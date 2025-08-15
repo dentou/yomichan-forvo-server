@@ -1,6 +1,6 @@
 import http.server
 import socketserver
-import requests
+# import requests
 import re
 import json
 import base64
@@ -12,10 +12,13 @@ from urllib.parse import urlparse
 from urllib.parse import parse_qs
 from dataclasses import dataclass, field
 from typing import List
+import cloudscraper
+from functools import lru_cache
 
-from requests.adapters import HTTPAdapter
-from requests.packages.urllib3.util.retry import Retry
+# from requests.adapters import HTTPAdapter
+# from requests.packages.urllib3.util.retry import Retry
 
+CLOUDFLARE_BLOCK_PHRASE = "Enable JavaScript and cookies to continue"
 
 # Config default values
 @dataclass
@@ -41,45 +44,44 @@ class Forvo():
     """
     _SERVER_HOST = "https://forvo.com"
     _AUDIO_HTTP_HOST = "https://audio12.forvo.com"
+
     def __init__(self, config=_forvo_config):
         self.config = config
         self._set_session()
 
     def _set_session(self):
         """
-        Sets the session with basic backoff retries.
-        Put in a separate function so we can try resetting the session if something goes wrong
+        Sets up the Cloudscraper session to bypass Cloudflare
         """
-        retry_strategy = Retry(
-            total=3,
-            backoff_factor=1,
-            status_forcelist=[429, 500, 502, 503, 504],
-            allowed_methods=["HEAD", "GET", "OPTIONS"]
-        )
-        adapter = HTTPAdapter(max_retries=retry_strategy)
-        self.session = requests.Session()
-        self.session.mount("https://", adapter)
-        self.session.mount("http://", adapter)
-        # Use my personal user agent to try to avoid scraping detection
-        self.session.headers.update(
-            {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1343.27",
-                "Accept-Language": "en-US,en;q=0.5",
-            }
-        )
+        self.session = cloudscraper.create_scraper()
 
     def _get(self, path):
         """
-        Makes a GET request assuming base url. Creates a new session if something goes wrong
+        Makes a GET request using cloudscraper to bypass Cloudflare.
+        Retries once with a new session if the challenge is detected.
         """
         url = self._SERVER_HOST + path
+        print(f"[GET] {url}")
         try:
-            return self.session.get(url, timeout=10).text
-
-        except Exception:
+            response = self.session.get(url, timeout=10)
+            if CLOUDFLARE_BLOCK_PHRASE in response.text:
+                raise Exception("Cloudflare challenge detected")
+            response.raise_for_status()
+            return response.text
+        except Exception as e:
+            print(f"[WARN] Request failed: {e}, retrying with new session...")
             self._set_session()
-            return self.session.get(url, timeout=10).text
+            try:
+                response = self.session.get(url, timeout=10)
+                if CLOUDFLARE_BLOCK_PHRASE in response.text:
+                    raise Exception("Cloudflare challenge still active after retry")
+                response.raise_for_status()
+                return response.text
+            except Exception as e2:
+                print(f"[ERROR] Retry failed: {e2}")
+                return ""
 
+    @lru_cache(maxsize=128)
     def word(self, w):
         """
         Scrape forvo's word page for audio sources
@@ -168,7 +170,6 @@ class Forvo():
                 "name": name
             })
         return audio_sources
-
     @classmethod
     def _extract_url(cls, element):
         play = element['onclick']
@@ -185,11 +186,12 @@ class Forvo():
             file = base64.b64decode(play_args[5]).decode("utf-8")
             url = f"{cls._AUDIO_HTTP_HOST}/audios/mp3/{file}"
         # Some pronunciations don't have a normalized version so fallback to raw
-        except:
+        except Exception:
             file = base64.b64decode(play_args[2]).decode("utf-8")
             url = f"{cls._AUDIO_HTTP_HOST}/mp3/{file}"
         return url
 
+    @lru_cache(maxsize=128)
     def search(self, s):
         """
         Scrape Forvo's search page for audio sources. Note that the search page omits the username
@@ -227,6 +229,8 @@ class ForvoHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        print(f"[DEBUG] GET path: {self.path}")
+
         # Extract 'term' and 'reading' query parameters
         query_components = parse_qs(urlparse(self.path).query)
         term = query_components["term"][0] if "term" in query_components else ""
@@ -261,14 +265,14 @@ class ForvoHandler(http.server.SimpleHTTPRequestHandler):
         audio_sources = self.forvo.word(term)
 
         # Try looking for word sources for 'reading'
-        if len(audio_sources) == 0:
+        if len(audio_sources) == 0 and reading and reading != term:
             audio_sources += self.forvo.word(reading)
 
         # Finally use forvo search to look for similar words
         if len(audio_sources) == 0:
             audio_sources += self.forvo.search(term)
 
-        if len(audio_sources) == 0:
+        if len(audio_sources) == 0 and reading and reading != term:
             audio_sources += self.forvo.search(reading)
 
         # Build JSON that yomichan requires
@@ -279,7 +283,9 @@ class ForvoHandler(http.server.SimpleHTTPRequestHandler):
         }
 
         # Writing the JSON contents with UTF-8
-        payload = bytes(json.dumps(resp), "utf8")
+        # payload = bytes(json.dumps(resp), "utf8")
+        payload = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-type", "application/json")
         self.send_header("Content-length", str(len(payload)))
